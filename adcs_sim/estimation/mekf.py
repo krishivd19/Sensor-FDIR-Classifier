@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -35,6 +36,20 @@ _NORM_TOL: float = 1e-12
 
 
 @dataclass(frozen=True)
+class MekfUpdateLog:
+    """Per-update MEKF innovation, covariance, NIS, and attitude correction log."""
+
+    sensor_id: Literal["mag", "sun"]
+    innov: FloatArray  # 3-vector innovation (T for mag; rad in body tangent plane for sun)
+    s_mat: FloatArray  # 3x3 SPD innovation covariance
+    norm_innov: FloatArray  # 3-vector S^{-1/2} @ innov
+    nis: float
+    dof: int
+    accepted: bool
+    att_corr_rad: float
+
+
+@dataclass(frozen=True)
 class MekfState:
     """Internal filter state for 6-state MEKF."""
 
@@ -48,6 +63,8 @@ class MekfState:
     last_sun_nis: float | None = None
     mag_accepted: bool = False
     sun_accepted: bool = False
+    last_mag_update: MekfUpdateLog | None = None
+    last_sun_update: MekfUpdateLog | None = None
 
 
 def init_mekf_state(
@@ -163,6 +180,14 @@ def _chi2_gate(prob: float, dof: int) -> float:
     return float(chi2.ppf(prob, df=dof))
 
 
+def _whiten_innov(s_mat: FloatArray, innov: FloatArray) -> FloatArray:
+    """Compute symmetric S^{-1/2} @ innov so ||norm_innov||^2 == innov^T S^{-1} innov."""
+    s_sym = 0.5 * (s_mat + s_mat.T)
+    eigvals, eigvecs = np.linalg.eigh(s_sym)
+    inv_sqrt = 1.0 / np.sqrt(np.maximum(eigvals, 1e-30))
+    return np.asarray(eigvecs @ (inv_sqrt * (eigvecs.T @ innov)), dtype=np.float64)
+
+
 def _kalman_update_joseph(
     q_hat: FloatArray,
     bias_hat: FloatArray,
@@ -171,16 +196,17 @@ def _kalman_update_joseph(
     h_mat: FloatArray,
     r_mat: FloatArray,
     nis_gate_prob: float,
-) -> tuple[FloatArray, FloatArray, FloatArray, float, bool]:
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, float, bool, float]:
     """Perform chi-square gated Joseph-form MEKF measurement update and reset."""
     s_mat = h_mat @ p_cov @ h_mat.T + r_mat
+    s_mat = 0.5 * (s_mat + s_mat.T)
     s_inv_nu = np.linalg.solve(s_mat, innov)
     nis = float(innov @ s_inv_nu)
 
     dof = innov.size
     gate = _chi2_gate(nis_gate_prob, dof)
     if nis > gate:
-        return q_hat, bias_hat, p_cov, nis, False
+        return q_hat, bias_hat, p_cov, s_mat, nis, False, 0.0
 
     k_gain = np.linalg.solve(s_mat.T, (p_cov @ h_mat.T).T).T
     dx = k_gain @ innov
@@ -208,7 +234,7 @@ def _kalman_update_joseph(
     p_reset = gamma @ p_upd @ gamma.T
     p_reset = 0.5 * (p_reset + p_reset.T)
 
-    return q_upd, bias_upd, p_reset, nis, True
+    return q_upd, bias_upd, p_reset, s_mat, nis, True, theta_norm
 
 
 def mekf_update_mag(
@@ -233,7 +259,7 @@ def mekf_update_mag(
     sigma_b_T = max(mag_cfg.noise_uT, 1e-4) * _UT_TO_T
     r_mat = (sigma_b_T**2) * (soft_inv @ soft_inv.T)
 
-    q_upd, bias_upd, p_upd, nis, accepted = _kalman_update_joseph(
+    q_upd, bias_upd, p_upd, s_mat, nis, accepted, att_corr_rad = _kalman_update_joseph(
         state.q_hat,
         state.bias_hat_rad_s,
         state.p_cov,
@@ -241,6 +267,16 @@ def mekf_update_mag(
         h_mat,
         r_mat,
         est_cfg.nis_gate_prob,
+    )
+    mag_log = MekfUpdateLog(
+        sensor_id="mag",
+        innov=innov.copy(),
+        s_mat=s_mat,
+        norm_innov=_whiten_innov(s_mat, innov),
+        nis=nis,
+        dof=3,
+        accepted=accepted,
+        att_corr_rad=att_corr_rad,
     )
     return MekfState(
         t_s=state.t_s,
@@ -253,6 +289,8 @@ def mekf_update_mag(
         last_sun_nis=state.last_sun_nis,
         mag_accepted=accepted,
         sun_accepted=state.sun_accepted,
+        last_mag_update=mag_log,
+        last_sun_update=state.last_sun_update,
     )
 
 
@@ -285,7 +323,7 @@ def mekf_update_sun(
     sigma_rad = max(math.hypot(sigma_noise, sigma_alb), 1e-5)
     r_2d = (sigma_rad**2) * np.eye(2, dtype=np.float64)
 
-    q_upd, bias_upd, p_upd, nis, accepted = _kalman_update_joseph(
+    q_upd, bias_upd, p_upd, s_2d, nis, accepted, att_corr_rad = _kalman_update_joseph(
         state.q_hat,
         state.bias_hat_rad_s,
         state.p_cov,
@@ -293,6 +331,20 @@ def mekf_update_sun(
         h_2d,
         r_2d,
         est_cfg.nis_gate_prob,
+    )
+    # Embed 2D tangent-plane innovation & covariance into 3D body frame (radial variance = 1.0)
+    innov_3d = np.asarray(u_basis.T @ innov_2d, dtype=np.float64)
+    s_embed = u_basis.T @ s_2d @ u_basis + np.outer(s_hat_body, s_hat_body)
+    s_3d = 0.5 * (s_embed + s_embed.T)
+    sun_log = MekfUpdateLog(
+        sensor_id="sun",
+        innov=innov_3d,
+        s_mat=s_3d,
+        norm_innov=_whiten_innov(s_3d, innov_3d),
+        nis=nis,
+        dof=2,
+        accepted=accepted,
+        att_corr_rad=att_corr_rad,
     )
     return MekfState(
         t_s=state.t_s,
@@ -305,6 +357,8 @@ def mekf_update_sun(
         last_sun_nis=nis,
         mag_accepted=state.mag_accepted,
         sun_accepted=accepted,
+        last_mag_update=state.last_mag_update,
+        last_sun_update=sun_log,
     )
 
 

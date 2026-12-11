@@ -430,6 +430,135 @@ class MonteCarloConfig(_StrictModel):
         return self
 
 
+class FdirBaselinesConfig(_StrictModel):
+    """Classical FDIR detector and rule-based isolator thresholds."""
+
+    chi2_window_s: float = Field(default=30.0, gt=0.0)
+    chi2_alpha_prob: float = Field(default=0.999, gt=0.0, lt=1.0)
+    cusum_mean_drift_sigma: float = Field(default=0.5, gt=0.0)
+    cusum_mean_threshold: float = Field(default=12.0, gt=0.0)
+    cusum_var_drift_sigma: float = Field(default=0.5, gt=0.0)
+    cusum_var_threshold: float = Field(default=15.0, gt=0.0)
+    isolation_nis_ratio_thresh: float = Field(default=2.0, gt=0.0)
+    isolation_bias_slope_deg_s2: float = Field(default=0.002, gt=0.0)
+
+
+class FdirRecoveryConfig(_StrictModel):
+    """Per-fault recovery policy and safety fallback parameters."""
+
+    sun_stuck_action: Literal["gate_sun", "safe"] = "gate_sun"
+    mag_fault_action: Literal["gate_mag", "safe"] = "gate_mag"
+    gyro_bias_action: Literal["inflate_q_bias", "reinit_bias", "safe"] = "inflate_q_bias"
+    low_conf_action: Literal["safe", "hold"] = "safe"
+    gyro_q_bias_inflate_factor: float = Field(default=100.0, ge=1.0)
+    bias_reinit_sigma_deg_h: float = Field(default=500.0, gt=0.0)
+    recovery_verify_dwell_s: float = Field(default=20.0, ge=0.0)
+    max_recovery_attempts_count: int = Field(default=3, ge=1)
+
+
+class FdirDatasetConfig(_StrictModel):
+    """FDIR randomized dataset generation and split parameters."""
+
+    num_runs: int = Field(default=2400, ge=1)
+    healthy_fraction: float = Field(default=0.62, ge=0.60, le=1.0)
+    train_presets: list[str] = Field(default_factory=lambda: ["1U", "2U", "3U"], min_length=1)
+    test_presets: list[str] = Field(default_factory=lambda: ["6U"], min_length=1)
+    train_run_frac: float = Field(default=0.70, gt=0.0, lt=1.0)
+    val_run_frac: float = Field(default=0.15, gt=0.0, lt=1.0)
+    test_run_frac: float = Field(default=0.15, gt=0.0, lt=1.0)
+    duration_orbits: float = Field(default=2.5, gt=0.0)
+    dt_s: float = Field(default=0.2, gt=0.0)
+    log_dt_s: float = Field(default=1.0, gt=0.0)
+    seed: int = Field(default=2026, ge=0)
+    onset_min_s: float = Field(default=300.0, ge=0.0)
+    onset_margin_end_s: float = Field(default=600.0, gt=0.0)
+    fault_duration_min_s: float = Field(default=120.0, gt=0.0)
+    fault_duration_max_s: float = Field(default=6000.0, gt=0.0)
+    gyro_bias_min_deg_s: float = Field(default=0.01, gt=0.0)
+    gyro_bias_max_deg_s: float = Field(default=3.0, gt=0.0)
+    mag_noise_mult_min: float = Field(default=3.0, gt=1.0)
+    mag_noise_mult_max: float = Field(default=25.0, gt=1.0)
+
+    @model_validator(mode="after")
+    def _validate_dataset_cfg(self) -> FdirDatasetConfig:
+        total_frac = self.train_run_frac + self.val_run_frac + self.test_run_frac
+        if abs(total_frac - 1.0) > 1e-6:
+            raise ValueError(
+                f"fdir.dataset split fractions must sum to 1.0, got {total_frac:.6f}."
+            )
+        if set(self.train_presets) & set(self.test_presets):
+            raise ValueError("fdir.dataset.train_presets and test_presets must be disjoint.")
+        if self.log_dt_s < self.dt_s:
+            raise ValueError("fdir.dataset.log_dt_s must be >= fdir.dataset.dt_s.")
+        if self.fault_duration_max_s < self.fault_duration_min_s:
+            raise ValueError(
+                "fdir.dataset.fault_duration_max_s must be >= fault_duration_min_s."
+            )
+        if self.gyro_bias_max_deg_s < self.gyro_bias_min_deg_s:
+            raise ValueError(
+                "fdir.dataset.gyro_bias_max_deg_s must be >= gyro_bias_min_deg_s."
+            )
+        if self.mag_noise_mult_max < self.mag_noise_mult_min:
+            raise ValueError(
+                "fdir.dataset.mag_noise_mult_max must be >= mag_noise_mult_min."
+            )
+        return self
+
+
+class FdirTrainingConfig(_StrictModel):
+    """ML model training and calibration parameters."""
+
+    model_type: Literal["iforest", "cnn1d", "gru"] = "cnn1d"
+    batch_size: int = Field(default=64, ge=1)
+    epochs: int = Field(default=40, ge=1)
+    learning_rate: float = Field(default=1.0e-3, gt=0.0)
+    weight_decay: float = Field(default=1.0e-4, ge=0.0)
+    loss_type: Literal["weighted_ce", "focal"] = "focal"
+    focal_gamma: float = Field(default=2.0, ge=0.0)
+    temperature_init: float = Field(default=1.0, gt=0.0)
+    val_patience_epochs: int = Field(default=8, ge=1)
+    seed: int = Field(default=2026, ge=0)
+
+
+class FdirExportConfig(_StrictModel):
+    """Export, quantization, and embedded footprint targets."""
+
+    max_model_size_kb: float = Field(default=100.0, gt=0.0)
+    max_latency_ms: float = Field(default=1.0, gt=0.0)
+    quantize_int8: bool = True
+
+
+class FdirConfig(_StrictModel):
+    """Top-level Sensor FDIR configuration section."""
+
+    enabled: bool = False
+    sample_dt_s: float = Field(default=1.0, gt=0.0)
+    window_s: float = Field(default=60.0, gt=0.0)
+    long_window_s: float = Field(default=5700.0, gt=0.0)
+    long_window_stride_s: float = Field(default=30.0, gt=0.0)
+    persistence_k: int = Field(default=4, ge=1)
+    persistence_n: int = Field(default=6, ge=1)
+    cooldown_s: float = Field(default=30.0, ge=0.0)
+    confidence_min_prob: float = Field(default=0.70, gt=0.0, le=1.0)
+    ood_score_threshold: float = Field(default=0.0)
+    false_alarm_budget_per_orbit: float = Field(default=0.05, gt=0.0)
+    baselines: FdirBaselinesConfig = Field(default_factory=FdirBaselinesConfig)
+    recovery: FdirRecoveryConfig = Field(default_factory=FdirRecoveryConfig)
+    dataset: FdirDatasetConfig = Field(default_factory=FdirDatasetConfig)
+    training: FdirTrainingConfig = Field(default_factory=FdirTrainingConfig)
+    export: FdirExportConfig = Field(default_factory=FdirExportConfig)
+
+    @model_validator(mode="after")
+    def _validate_fdir(self) -> FdirConfig:
+        if self.persistence_k > self.persistence_n:
+            raise ValueError("fdir.persistence_k must be <= fdir.persistence_n.")
+        if self.long_window_s < self.window_s:
+            raise ValueError("fdir.long_window_s must be >= fdir.window_s.")
+        if self.long_window_stride_s < self.sample_dt_s:
+            raise ValueError("fdir.long_window_stride_s must be >= fdir.sample_dt_s.")
+        return self
+
+
 class AdcsConfig(_StrictModel):
     """Top-level validated configuration for an ADCS simulation run."""
 
@@ -446,6 +575,7 @@ class AdcsConfig(_StrictModel):
     sim: SimConfig
     feasibility: FeasibilityConfig = Field(default_factory=FeasibilityConfig)
     montecarlo: MonteCarloConfig = Field(default_factory=MonteCarloConfig)
+    fdir: FdirConfig = Field(default_factory=FdirConfig)
 
     @model_validator(mode="after")
     def _validate_cross_section(self) -> AdcsConfig:

@@ -11,7 +11,7 @@ Rule 2 compliance: controllers and ModeManager consume ONLY Estimate and HealthF
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 
 import numpy as np
@@ -49,6 +49,7 @@ from adcs_sim.core.quaternion import (
     quat_to_axis_angle,
 )
 from adcs_sim.core.time import datetime_to_jd
+from adcs_sim.core.types import FdirTelemetry, MekfUpdateHistory
 from adcs_sim.dynamics.disturbances import compute_disturbance_torques
 from adcs_sim.environment.eclipse import illumination_fraction
 from adcs_sim.environment.magfield import igrf_ecef_batch_t, tilted_dipole_ecef_t
@@ -60,6 +61,7 @@ from adcs_sim.environment.orbit import (
 from adcs_sim.environment.sun import sun_position_eci
 from adcs_sim.estimation.mekf import (
     MekfState,
+    MekfUpdateLog,
     init_mekf_state,
     mekf_propagate,
     mekf_to_estimate,
@@ -76,6 +78,12 @@ FloatArray = NDArray[np.float64]
 
 _ENV_GRID_DT_S: float = 5.0
 _TWO_PI: float = 2.0 * math.pi
+_MODE_TO_ID: dict[AdcsMode, int] = {
+    AdcsMode.DETUMBLE: 0,
+    AdcsMode.SUN_ACQUIRE: 1,
+    AdcsMode.NADIR_POINT: 2,
+    AdcsMode.SAFE: 3,
+}
 
 
 @dataclass(frozen=True)
@@ -113,6 +121,7 @@ class SimResult:
     v_eci_m_s: FloatArray
     sun_unit_eci: FloatArray
     transitions: tuple[ModeTransition, ...]
+    fdir: FdirTelemetry | None = None
 
 
 def _in_windows(t_s: float, windows: tuple[tuple[float, float], ...]) -> bool:
@@ -233,6 +242,7 @@ def run_simulation(
     faults: FaultSchedule | None = None,
     initial_mode: AdcsMode = AdcsMode.DETUMBLE,
     bootstrap_with_vectors: bool = True,
+    record_updates: bool = True,
 ) -> SimResult:
     """Execute a full deterministic multi-rate closed-loop ADCS simulation."""
     fault_sched = FaultSchedule() if faults is None else faults
@@ -318,6 +328,53 @@ def run_simulation(
     r_eci_out = np.empty((n_logs, 3), dtype=np.float64)
     v_eci_out = np.empty((n_logs, 3), dtype=np.float64)
     s_unit_out = np.empty((n_logs, 3), dtype=np.float64)
+
+    # Preallocated truth-free FDIR telemetry arrays
+    f_mag_innov = np.zeros((n_logs, 3), dtype=np.float64)
+    f_mag_s = np.zeros((n_logs, 3, 3), dtype=np.float64)
+    f_mag_norm = np.zeros((n_logs, 3), dtype=np.float64)
+    f_mag_nis = np.zeros(n_logs, dtype=np.float64)
+    f_mag_upd = np.zeros(n_logs, dtype=np.bool_)
+    f_mag_acc = np.zeros(n_logs, dtype=np.bool_)
+    f_mag_blk = np.zeros(n_logs, dtype=np.bool_)
+
+    f_sun_innov = np.zeros((n_logs, 3), dtype=np.float64)
+    f_sun_s = np.zeros((n_logs, 3, 3), dtype=np.float64)
+    f_sun_norm = np.zeros((n_logs, 3), dtype=np.float64)
+    f_sun_nis = np.zeros(n_logs, dtype=np.float64)
+    f_sun_upd = np.zeros(n_logs, dtype=np.bool_)
+    f_sun_acc = np.zeros(n_logs, dtype=np.bool_)
+
+    f_bias_hat = np.zeros((n_logs, 3), dtype=np.float64)
+    f_dbias_dt = np.zeros((n_logs, 3), dtype=np.float64)
+    f_cov_tot = np.zeros(n_logs, dtype=np.float64)
+    f_cov_att = np.zeros(n_logs, dtype=np.float64)
+    f_cov_bias = np.zeros(n_logs, dtype=np.float64)
+    f_att_corr = np.zeros(n_logs, dtype=np.float64)
+    f_est_valid = np.zeros(n_logs, dtype=np.bool_)
+    f_eclipse = np.zeros(n_logs, dtype=np.bool_)
+    f_torquer = np.zeros(n_logs, dtype=np.bool_)
+    f_mode_ids = np.zeros(n_logs, dtype=np.uint8)
+    f_omega_norm = np.zeros(n_logs, dtype=np.float64)
+    f_gyro_valid = np.zeros(n_logs, dtype=np.bool_)
+    f_mag_valid = np.zeros(n_logs, dtype=np.bool_)
+    f_sun_valid = np.zeros(n_logs, dtype=np.bool_)
+
+    upd_times: list[float] = []
+    upd_sids: list[int] = []
+    upd_innov: list[FloatArray] = []
+    upd_s_mat: list[FloatArray] = []
+    upd_norm: list[FloatArray] = []
+    upd_nis: list[float] = []
+    upd_dof: list[int] = []
+    upd_acc: list[bool] = []
+    upd_corr: list[float] = []
+
+    pending_mag_log: MekfUpdateLog | None = None
+    pending_sun_log: MekfUpdateLog | None = None
+    pending_att_corr_rad = 0.0
+    prev_logged_bias = mekf.bias_hat_rad_s.copy()
+    prev_logged_t_s = 0.0
 
     active_wheels = np.ones(cfg.wheels.num_wheels, dtype=np.bool_)
     fired_wheel_faults: set[int] = set()
@@ -455,10 +512,37 @@ def run_simulation(
 
         if m_rd.valid and (step % mag_stride == 0):
             mekf = mekf_update_mag(mekf, m_rd.b_meas_body_T, b_eci, cfg.sensors.mag, cfg.estimation)
+            if mekf.last_mag_update is not None:
+                pending_mag_log = mekf.last_mag_update
+                pending_att_corr_rad += mekf.last_mag_update.att_corr_rad
+                if record_updates:
+                    upd_times.append(t_s)
+                    upd_sids.append(0)
+                    upd_innov.append(mekf.last_mag_update.innov)
+                    upd_s_mat.append(mekf.last_mag_update.s_mat)
+                    upd_norm.append(mekf.last_mag_update.norm_innov)
+                    upd_nis.append(mekf.last_mag_update.nis)
+                    upd_dof.append(mekf.last_mag_update.dof)
+                    upd_acc.append(mekf.last_mag_update.accepted)
+                    upd_corr.append(mekf.last_mag_update.att_corr_rad)
         if s_rd.valid and (step % sun_stride == 0):
+            prev_sun_upd = mekf.last_sun_update
             mekf = mekf_update_sun(
                 mekf, s_rd.sun_meas_body, s_unit_eci, cfg.sensors.sun, cfg.estimation
             )
+            if mekf.last_sun_update is not None and mekf.last_sun_update is not prev_sun_upd:
+                pending_sun_log = mekf.last_sun_update
+                pending_att_corr_rad += mekf.last_sun_update.att_corr_rad
+                if record_updates:
+                    upd_times.append(t_s)
+                    upd_sids.append(1)
+                    upd_innov.append(mekf.last_sun_update.innov)
+                    upd_s_mat.append(mekf.last_sun_update.s_mat)
+                    upd_norm.append(mekf.last_sun_update.norm_innov)
+                    upd_nis.append(mekf.last_sun_update.nis)
+                    upd_dof.append(mekf.last_sun_update.dof)
+                    upd_acc.append(mekf.last_sun_update.accepted)
+                    upd_corr.append(mekf.last_sun_update.att_corr_rad)
             if not mekf.sun_accepted:
                 sun_nis_reject_streak += 1
             else:
@@ -489,14 +573,7 @@ def run_simulation(
                 )
                 q_snap, valid_snap = q_res.q_bi, q_res.valid
             if valid_snap:
-                mekf = MekfState(
-                    t_s=mekf.t_s,
-                    q_hat=q_snap,
-                    bias_hat_rad_s=mekf.bias_hat_rad_s,
-                    p_cov=mekf.p_cov,
-                    omega_hat_rad_s=mekf.omega_hat_rad_s,
-                    valid=True,
-                )
+                mekf = replace(mekf, q_hat=q_snap, valid=True)
 
         est_valid = (
             mekf.valid
@@ -509,11 +586,9 @@ def run_simulation(
             est_valid = est_valid or mode_state.mode == AdcsMode.DETUMBLE
 
         est = mekf_to_estimate(
-            MekfState(
+            replace(
+                mekf,
                 t_s=t_s,
-                q_hat=mekf.q_hat,
-                bias_hat_rad_s=mekf.bias_hat_rad_s,
-                p_cov=mekf.p_cov,
                 omega_hat_rad_s=(
                     g_rd.omega_meas_rad_s - mekf.bias_hat_rad_s
                     if g_rd.valid
@@ -697,11 +772,114 @@ def run_simulation(
             r_eci_out[log_idx] = r_eci
             v_eci_out[log_idx] = v_eci
             s_unit_out[log_idx] = s_unit_eci
+
+            if pending_mag_log is not None:
+                f_mag_innov[log_idx] = pending_mag_log.innov
+                f_mag_s[log_idx] = pending_mag_log.s_mat
+                f_mag_norm[log_idx] = pending_mag_log.norm_innov
+                f_mag_nis[log_idx] = pending_mag_log.nis
+                f_mag_upd[log_idx] = True
+                f_mag_acc[log_idx] = pending_mag_log.accepted
+            f_mag_blk[log_idx] = m_rd.blanked
+
+            if pending_sun_log is not None:
+                f_sun_innov[log_idx] = pending_sun_log.innov
+                f_sun_s[log_idx] = pending_sun_log.s_mat
+                f_sun_norm[log_idx] = pending_sun_log.norm_innov
+                f_sun_nis[log_idx] = pending_sun_log.nis
+                f_sun_upd[log_idx] = True
+                f_sun_acc[log_idx] = pending_sun_log.accepted
+
+            f_bias_hat[log_idx] = mekf.bias_hat_rad_s
+            if log_idx > 0 and t_s > prev_logged_t_s:
+                f_dbias_dt[log_idx] = (mekf.bias_hat_rad_s - prev_logged_bias) / (
+                    t_s - prev_logged_t_s
+                )
+            prev_logged_bias = mekf.bias_hat_rad_s.copy()
+            prev_logged_t_s = t_s
+
+            tr_att = float(np.trace(mekf.p_cov[:3, :3]))
+            tr_bias = float(np.trace(mekf.p_cov[3:, 3:]))
+            f_cov_att[log_idx] = tr_att
+            f_cov_bias[log_idx] = tr_bias
+            f_cov_tot[log_idx] = tr_att + tr_bias
+            f_att_corr[log_idx] = pending_att_corr_rad
+            f_est_valid[log_idx] = est.valid
+            f_eclipse[log_idx] = s_rd.in_eclipse
+            f_torquer[log_idx] = mtq_window_active
+            f_mode_ids[log_idx] = _MODE_TO_ID[mode_state.mode]
+            f_omega_norm[log_idx] = float(np.linalg.norm(est.omega_hat_rad_s))
+            f_gyro_valid[log_idx] = g_rd.valid
+            f_mag_valid[log_idx] = m_rd.valid
+            f_sun_valid[log_idx] = s_rd.valid
+
+            pending_mag_log = None
+            pending_sun_log = None
+            pending_att_corr_rad = 0.0
             log_idx += 1
 
         q_true, w_true, hw_body = _fast_rk4_rigid_body_step(
             q_true, w_true, hw_body, j_mat, j_inv, tau_wheel_body, tau_ext, dt_s
         )
+
+    update_history: MekfUpdateHistory | None = None
+    if record_updates:
+        if upd_times:
+            update_history = MekfUpdateHistory(
+                times_s=np.asarray(upd_times, dtype=np.float64),
+                sensor_ids=np.asarray(upd_sids, dtype=np.uint8),
+                innov=np.asarray(upd_innov, dtype=np.float64),
+                s_mat=np.asarray(upd_s_mat, dtype=np.float64),
+                norm_innov=np.asarray(upd_norm, dtype=np.float64),
+                nis=np.asarray(upd_nis, dtype=np.float64),
+                dof=np.asarray(upd_dof, dtype=np.uint8),
+                accepted=np.asarray(upd_acc, dtype=np.bool_),
+                att_corr_rad=np.asarray(upd_corr, dtype=np.float64),
+            )
+        else:
+            update_history = MekfUpdateHistory(
+                times_s=np.empty(0, dtype=np.float64),
+                sensor_ids=np.empty(0, dtype=np.uint8),
+                innov=np.empty((0, 3), dtype=np.float64),
+                s_mat=np.empty((0, 3, 3), dtype=np.float64),
+                norm_innov=np.empty((0, 3), dtype=np.float64),
+                nis=np.empty(0, dtype=np.float64),
+                dof=np.empty(0, dtype=np.uint8),
+                accepted=np.empty(0, dtype=np.bool_),
+                att_corr_rad=np.empty(0, dtype=np.float64),
+            )
+
+    fdir_telemetry = FdirTelemetry(
+        times_s=times_out[:log_idx],
+        mag_innov_T=f_mag_innov[:log_idx],
+        mag_s_mat_T2=f_mag_s[:log_idx],
+        mag_norm_innov=f_mag_norm[:log_idx],
+        mag_nis=f_mag_nis[:log_idx],
+        mag_updated=f_mag_upd[:log_idx],
+        mag_accepted=f_mag_acc[:log_idx],
+        mag_blanked=f_mag_blk[:log_idx],
+        sun_innov=f_sun_innov[:log_idx],
+        sun_s_mat=f_sun_s[:log_idx],
+        sun_norm_innov=f_sun_norm[:log_idx],
+        sun_nis=f_sun_nis[:log_idx],
+        sun_updated=f_sun_upd[:log_idx],
+        sun_accepted=f_sun_acc[:log_idx],
+        bias_hat_rad_s=f_bias_hat[:log_idx],
+        dbias_hat_dt_rad_s2=f_dbias_dt[:log_idx],
+        cov_trace_total=f_cov_tot[:log_idx],
+        cov_trace_att_rad2=f_cov_att[:log_idx],
+        cov_trace_bias_rad2_s2=f_cov_bias[:log_idx],
+        att_corr_mag_rad=f_att_corr[:log_idx],
+        est_valid=f_est_valid[:log_idx],
+        eclipse_flag=f_eclipse[:log_idx],
+        torquer_active=f_torquer[:log_idx],
+        mode_ids=f_mode_ids[:log_idx],
+        omega_hat_norm_rad_s=f_omega_norm[:log_idx],
+        gyro_valid=f_gyro_valid[:log_idx],
+        mag_valid=f_mag_valid[:log_idx],
+        sun_valid=f_sun_valid[:log_idx],
+        updates=update_history,
+    )
 
     return SimResult(
         times_s=times_out[:log_idx],
@@ -722,4 +900,5 @@ def run_simulation(
         v_eci_m_s=v_eci_out[:log_idx],
         sun_unit_eci=s_unit_out[:log_idx],
         transitions=mode_state.transition_log,
+        fdir=fdir_telemetry,
     )
