@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "adcs-sim: High-Fidelity CubeSat ADCS Simulator"
+message: "If you use this software, please cite it as below."
+type: software
+authors:
+  - family-names: "Desai"
+    given-names: "Krishiv"
+repository-code: "https://github.com/krishivd19/ADCS_Simulator"
+license: MIT
+version: "0.1.0"
+date-released: "2026-04-17"
+keywords:
+  - cubesat
+  - adcs
+  - attitude-control
+  - mekf
+  - spacecraft-simulation
+  - magnetorquer
+  - reaction-wheel

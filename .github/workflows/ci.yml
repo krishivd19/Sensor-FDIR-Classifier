@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package and dev tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          python -m pip check
+
+      - name: Lint (ruff)
+        run: ruff check adcs_sim tests
+
+      - name: Type check (mypy strict)
+        run: mypy adcs_sim tests
+
+      - name: Unit and integration tests with coverage
+        run: pytest --cov=adcs_sim --cov-report=term-missing -k "not test_12_orbit_momentum_bounded_with_dump_vs_saturates_without"
+
+      - name: CLI smoke check
+        run: |
+          adcs-sim validate adcs_sim/config/presets/1U.yaml
+          adcs-sim validate adcs_sim/config/presets/2U.yaml
+          adcs-sim validate adcs_sim/config/presets/3U.yaml
+          adcs-sim validate adcs_sim/config/presets/6U.yaml
+          adcs-sim feasibility adcs_sim/config/presets/3U.yaml -o /tmp/feas

@@ -1,0 +1,97 @@
+spacecraft:
+  name: "1U-CubeSat"
+  mass_kg: 1.33
+  inertia_kgm2:
+    - [0.0022, 0.0, 0.0]
+    - [0.0, 0.0022, 0.0]
+    - [0.0, 0.0, 0.0020]
+  cg_offset_m: [0.002, -0.001, 0.003]
+  area_m2: 0.01
+  cd: 2.2
+  cr: 1.3
+  residual_dipole_Am2: [0.0005, -0.0005, 0.0005]
+
+orbit:
+  keplerian:
+    alt_km: 500.0
+    inc_deg: 97.4
+    raan_deg: 30.0
+    ecc: 0.001
+    argp_deg: 0.0
+    ta_deg: 0.0
+
+wheels:
+  config: "orthogonal3"
+  max_torque_Nm: 0.0005
+  max_momentum_Nms: 0.002
+  inertia_kgm2: 5.0e-6
+  friction:
+    coulomb_Nm: 2.0e-6
+    viscous_Nms: 2.0e-7
+  motor_tau_s: 0.02
+
+magnetorquers:
+  max_dipole_Am2: [0.10, 0.10, 0.10]
+  actuate_ms: 800.0
+  sample_ms: 200.0
+
+sensors:
+  gyro:
+    arw_deg_rt_h: 0.25
+    rrw_deg_h_rt_h: 5.0
+    bias_init_deg_h: [10.0, -10.0, 5.0]
+    quantization_deg_s: 0.001
+    rate_hz: 5.0
+  mag:
+    noise_uT: 0.15
+    bias_uT: [0.3, -0.2, 0.1]
+    soft_iron:
+      - [1.0, 0.0, 0.0]
+      - [0.0, 1.0, 0.0]
+      - [0.0, 0.0, 1.0]
+    rate_hz: 5.0
+  sun:
+    noise_deg: 0.5
+    fov_deg: 120.0
+    albedo_err_deg: 1.0
+    mounting:
+      - [1.0, 0.0, 0.0]
+      - [-1.0, 0.0, 0.0]
+      - [0.0, 1.0, 0.0]
+      - [0.0, -1.0, 0.0]
+      - [0.0, 0.0, 1.0]
+      - [0.0, 0.0, -1.0]
+    rate_hz: 5.0
+
+initial:
+  q: [1.0, 0.0, 0.0, 0.0]
+  omega_deg_s: [10.0, -8.0, 12.0]
+
+control:
+  rate_hz: 5.0
+  detumble:
+    k_bdot_Am2_s_T: null
+    filter_tau_s: 0.5
+    direction_preserving_sat: true
+  pointing:
+    wn_rad_s: 0.25
+    zeta: 0.707
+    mode: "pd"
+    max_slew_rate_deg_s: 2.0
+  dump:
+    on_frac: 0.75
+    off_frac: 0.25
+    k_dump_1_s: 0.05
+
+modes:
+  detumble_exit_deg_s: 1.0
+  detumble_reenter_deg_s: 3.0
+  sun_acq_err_deg: 5.0
+  dwell_s: 20.0
+
+sim:
+  dt_s: 0.2
+  duration_orbits: 2.0
+  seed: 42
+  epoch_utc: "2026-03-20T12:00:00Z"
+  log_dt_s: 1.0
